@@ -28,10 +28,17 @@ function workloadProgress(progress) {
   let done = 0;
   let total = 0;
   for (const plate of progress.values()) {
-    done += plate.done;
+    done += Math.min(plate.total, plate.copies * plate.paths + plate.active);
     total += plate.total;
   }
   return { done, total };
+}
+
+function keyOptions(document) {
+  return [
+    ['none', 'None · single station'],
+    ...document.layers.filter(layer => layer.visible).map(layer => [layer.id, layer.label]),
+  ];
 }
 
 export class RunPanel {
@@ -51,6 +58,9 @@ export class RunPanel {
       ['loupe', 'Loupe / 40 samples per span'],
     ], session.quality, this.guard(value => session.setQuality(value)));
     this.quality.id = 'grade';
+    this.key = choice(keyOptions(session.desk.document), session.keyPlate ?? 'none',
+      this.guard(value => session.setKeyPlate(value === 'none' ? null : value)));
+    this.key.id = 'key-plate';
     this.trace = button('Trace drawing', this.guard(async () => {
       this.beforeStart();
       await session.run();
@@ -76,6 +86,9 @@ export class RunPanel {
       if (!row) throw new Error('Trace a sample first');
       download('workercurve-timing.json', JSON.stringify(row, null, 2), 'application/json');
     }));
+    this.verifyRows = tag('div');
+    this.verifyState = tag('p', '', 'secondary');
+    this.verifyState.id = 'key-check';
     this.proofRows = tag('div');
     this.probeRows = tag('div');
     this.markCount = numeric(12, 1, 100);
@@ -85,7 +98,7 @@ export class RunPanel {
     this.root.append(
       group(
         'Tracing bench', field('Execution lane', this.mode), field('Sampling grade', this.quality),
-        line(this.trace, this.cancel), this.traceProgress, this.traceState,
+        field('Key plate', this.key), line(this.trace, this.cancel), this.traceProgress, this.traceState,
       ),
       group(
         'Lane comparison', line(this.compare, this.export), this.batchLabel,
@@ -95,6 +108,7 @@ export class RunPanel {
         details('Long-task events', this.longTasks),
       ),
       group('Proof inspection', this.proofRows, field('Probe intervals', this.markCount), this.probeRows),
+      group('Key plate check', this.verifyState, this.verifyRows),
     );
   }
 
@@ -102,12 +116,14 @@ export class RunPanel {
     if (this.sequence) return;
     const revision = this.session.desk.revision;
     const quality = this.session.quality;
+    const keyPlate = this.session.keyPlate;
     this.beforeStart();
     this.parityRecord = null;
     try {
       this.sequence = 'Tracing the main-thread lane';
       const main = await this.session.run('main');
-      if (this.session.desk.revision !== revision || this.session.quality !== quality) return;
+      if (this.session.desk.revision !== revision || this.session.quality !== quality ||
+          this.session.keyPlate !== keyPlate) return;
       this.sequence = 'Tracing the module-worker lane';
       const worker = await this.session.run('worker');
       this.parityRecord = { revision, quality, value: compareProofs(main, worker) };
@@ -117,9 +133,24 @@ export class RunPanel {
     }
   }
 
+  paintOptions() {
+    const options = keyOptions(this.session.desk.document);
+    const current = this.session.keyPlate ?? 'none';
+    const shown = [...this.key.options].map(option => option.value);
+    if (options.length !== shown.length || options.some(([value], i) => value !== shown[i])) {
+      this.key.replaceChildren(...options.map(([value, label]) => {
+        const option = tag('option', label);
+        option.value = value;
+        return option;
+      }));
+    }
+    this.key.value = current;
+  }
+
   paintStatus() {
     const state = this.session.active;
     const { queued, slots } = this.session.pool.status();
+    this.paintOptions();
     this.trace.disabled = Boolean(state) || Boolean(this.sequence);
     this.cancel.disabled = !state;
     this.compare.disabled = Boolean(state) || Boolean(this.sequence);
@@ -243,6 +274,32 @@ export class RunPanel {
     this.paintLatest();
     this.paintComparison();
     this.paintParity();
+    this.paintKeyCheck();
     this.paintProof();
+  }
+
+  paintKeyCheck() {
+    const { proof, keyPlate } = this.session;
+    if (!keyPlate) {
+      this.verifyState.textContent = 'No key plate selected; each plate is traced once.';
+      this.verifyRows.replaceChildren();
+      return;
+    }
+    const check = proof?.verification;
+    if (!check) {
+      this.verifyState.textContent = 'Key plate ' + keyPlate + ' will be traced by two stations.';
+      this.verifyRows.replaceChildren();
+      return;
+    }
+    this.verifyState.textContent = check.reason;
+    this.verifyRows.replaceChildren(dataGrid(
+      ['Plate', 'Stations', 'Matched samples', 'Check'],
+      [[
+        check.layerId,
+        check.stations?.length ? check.stations.map(slot => 'Worker ' + slot).join(' / ') : 'Pending',
+        check.ok ? format(check.samples, 0) : '—',
+        check.ok ? 'Matched' : check.reason,
+      ]],
+    ));
   }
 }

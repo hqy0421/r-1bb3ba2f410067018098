@@ -26,6 +26,13 @@ On other shells, use `npm` in place of `npm.cmd`.
   clock or simulate the cut to inspect motion. Download the traveller (machine
   settings and plate order) or a JSON contour file. Cut tickets model work on a
   bench and are not commands for physical equipment.
+- Pick a **Key plate** before tracing to have both module workers trace that
+  plate independently; every other plate is traced once. The first key result
+  can be inspected while the second is still running, but the ticket gate stays
+  closed until both stations return. The two results are compared sample by
+  sample (coordinates, travel and tool width), so equal total lengths do not
+  hide a mismatch. A failed or same-station pair blocks the ticket; a passing
+  pair is still cut only once in the released program.
 - Use **Rosette / engraving stock** at **Loupe** grade to compare timings on a
   denser drawing. **Trace both lanes** runs the lanes sequentially and keeps both
   measurements and checks the sampled toolpath for parity. The timing record

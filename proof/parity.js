@@ -2,6 +2,9 @@ const TOLERANCE = 0.000001;
 
 function comparePath(left, right) {
   if (left.id !== right.id || left.closed !== right.closed) return 'Path directory differs';
+  if (!Number.isFinite(left.width) || Math.abs(left.width - right.width) > TOLERANCE) {
+    return 'Path tool width differs';
+  }
   for (const key of ['length', 'swept', 'signedArea', 'minimumRadius', 'maximumRadius']) {
     if (!Number.isFinite(left[key]) || Math.abs(left[key] - right[key]) > TOLERANCE) {
       return 'Path measurement differs (' + key + ')';
@@ -10,7 +13,7 @@ function comparePath(left, right) {
   return null;
 }
 
-function comparePlate(left, right) {
+export function comparePlateResult(left, right) {
   if (left.layerId !== right.layerId || left.ink !== right.ink) {
     return 'Plate identity differs';
   }
@@ -49,7 +52,7 @@ export function compareProofs(left, right) {
   for (let index = 0; index < left.plates.length; index++) {
     const a = left.plates[index];
     const b = right.plates[index];
-    const reason = comparePlate(a, b);
+    const reason = comparePlateResult(a, b);
     const count = a.offsets.at(-1);
     if (!reason) samples += count;
     plates.push({ id: a.layerId, samples: count, reason });

@@ -9,10 +9,28 @@ export function releaseDecision(proof, desk, quality) {
   if (quality === 'draft') {
     return { ok: false, reason: 'Use press or loupe grade for a cutting run' };
   }
+  if (proof.pending) {
+    return {
+      ok: false,
+      reason: proof.verification && !proof.verification.ok
+        ? proof.verification.reason
+        : 'The proof is still collecting station results',
+    };
+  }
   const required = desk.document.layers.filter(layer => layer.visible);
   if (required.length !== proof.plates.length ||
       required.some((layer, i) => layer.id !== proof.plates[i].layerId)) {
     return { ok: false, reason: 'The proof does not cover the plate stack' };
+  }
+  if (proof.keyPlateId) {
+    const check = proof.verification;
+    if (!check || !check.ok) {
+      return {
+        ok: false,
+        reason: 'Key plate ' + proof.keyPlateId + ': ' +
+          (check?.reason ?? 'the paired check has not passed'),
+      };
+    }
   }
   if (proof.trim.length) {
     const first = proof.trim[0];

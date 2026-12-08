@@ -164,3 +164,155 @@ test('queued cancellation skips transfer and active cancellation releases the st
   pool.close();
   assert.equal(endpoint.closed, true);
 });
+
+function keyExample(keyId = 'lake', quality = 'press') {
+  const desk = new DrawingDesk(registerSheet());
+  const plan = planRun(desk.document, desk.revision, quality, 1, keyId);
+  const make = (job, slot = 1) => ({
+    id: job.id,
+    runId: job.runId,
+    layerId: job.layerId,
+    result: tracePlate(encodePlate(desk.document.layers[job.order]), job.quality),
+    trace: { mode: 'worker', slot },
+  });
+  return { desk, plan, make };
+}
+
+test('key plate is dispatched twice while every other plate stays single', async () => {
+  const { desk, plan } = keyExample();
+  assert.equal(plan.keyPlateId, 'lake');
+  assert.deepEqual(plan.jobs.map(job => [job.layerId, job.key]).sort(),
+    [['lake', true], ['ochre', false]].sort());
+  const printed = [];
+  await executePlan({
+    document: desk.document, plan, mode: 'main', signal: new AbortController().signal,
+    onProgress: () => {},
+    onReceipt: (job, receipt) => printed.push([job.layerId, receipt.trace.slot]),
+  });
+  assert.deepEqual(printed.map(([id]) => id).sort(), ['lake', 'lake', 'ochre']);
+});
+
+test('the first key result previews, but a ticket waits for the matching second result', () => {
+  const { desk, plan, make } = keyExample();
+  const assembly = new ProofAssembly(plan, { requireDistinct: true });
+  const key = plan.jobs.find(job => job.key);
+  const other = plan.jobs.find(job => !job.key);
+  assembly.accept(other, make(other, 2));
+  assembly.accept(key, make(key, 1));
+  const preview = assembly.preview();
+  assert.equal(preview.pending, true);
+  assert.equal(releaseDecision(preview, desk, 'press').ok, false);
+  assert.match(releaseDecision(preview, desk, 'press').reason, /second station|second result/i);
+  assert.equal(preview.verification.ok, false);
+  assembly.accept(key, make(key, 2));
+  const proof = assembly.finish();
+  assert.equal(proof.pending, false);
+  assert.equal(proof.verification.ok, true);
+  assert.equal(proof.verification.samples, key.samples);
+  assert.equal(proof.plates.length, 2);
+  assert.equal(releaseDecision(proof, desk, 'press').ok, true);
+});
+
+test('paired key results from the same station and mismatched coordinates are refused', () => {
+  const { desk, plan, make } = keyExample();
+  const key = plan.jobs.find(job => job.key);
+  const other = plan.jobs.find(job => !job.key);
+  const same = new ProofAssembly(plan, { requireDistinct: true });
+  same.accept(other, make(other, 2));
+  same.accept(key, make(key, 1));
+  same.accept(key, make(key, 1));
+  assert.equal(same.finish().verification.ok, false);
+
+  const different = new ProofAssembly(plan, { requireDistinct: true });
+  different.accept(other, make(other, 2));
+  const a = make(key, 1);
+  const b = make(key, 2);
+  b.result.samples[0] += 0.2;
+  b.result.length = a.result.length;
+  different.accept(key, a);
+  different.accept(key, b);
+  const proof = different.finish();
+  assert.equal(proof.verification.ok, false);
+  assert.match(proof.verification.reason, /Sample 0 differs/);
+  assert.equal(releaseDecision(proof, desk, 'press').ok, false);
+});
+
+test('a key tool-width difference is refused even when both total lengths agree', () => {
+  const { desk, plan, make } = keyExample();
+  const key = plan.jobs.find(job => job.key);
+  const other = plan.jobs.find(job => !job.key);
+  const assembly = new ProofAssembly(plan, { requireDistinct: true });
+  assembly.accept(other, make(other, 2));
+  const a = make(key, 1);
+  const b = make(key, 2);
+  b.result = structuredClone(b.result);
+  for (const row of b.result.paths) row.width = a.result.paths[0].width + 0.001;
+  b.result.length = a.result.length;
+  assembly.accept(key, a);
+  assembly.accept(key, b);
+  const proof = assembly.finish();
+  assert.equal(proof.verification.ok, false);
+  assert.match(proof.verification.reason, /width/i);
+  assert.equal(releaseDecision(proof, desk, 'press').ok, false);
+});
+
+test('a verified key plate is cut once in the released program', () => {
+  const { desk, plan, make } = keyExample();
+  const key = plan.jobs.find(job => job.key);
+  const other = plan.jobs.find(job => !job.key);
+  const assembly = new ProofAssembly(plan, { requireDistinct: true });
+  assembly.accept(other, make(other, 2));
+  assembly.accept(key, make(key, 1));
+  assembly.accept(key, make(key, 2));
+  const proof = assembly.finish();
+  const program = prepareProgram(proof, MACHINES.paper);
+  assert.deepEqual(program.byPlate.map(plate => plate.plate), ['ochre', 'lake']);
+  assert.equal(program.events.filter(event => event.kind === 'mount').length, 2);
+  assert.equal(program.proof.plates.length, 2);
+});
+
+test('two real stations split the key plate and agree', async () => {
+  const { desk, plan } = keyExample();
+  const endpoints = [new LocalStation(), new LocalStation()];
+  let made = 0;
+  const pool = new StationPool(2, () => endpoints[made++]);
+  const receipts = [];
+  const assembly = new ProofAssembly(plan, { requireDistinct: true });
+  const signal = new AbortController().signal;
+  const run = executePlan({
+    document: desk.document, plan, pool, mode: 'worker', signal,
+    onProgress: () => {},
+    onReceipt: (job, receipt) => {
+      assembly.accept(job, receipt);
+      receipts.push(receipt);
+    },
+  });
+  const deliver = (endpoint, message) => endpoint.deliver({
+    kind: 'done', id: message.job.id, runId: message.job.runId, layerId: message.job.layerId,
+    result: tracePlate(encodePlate(desk.document.layers[message.job.order]), message.job.quality),
+    trace: { received: 1, ready: 2, finished: 3 },
+  });
+  const pending = () => endpoints.flatMap(endpoint =>
+    endpoint.messages.filter(message => message.kind === 'work' && !message.served));
+  while (true) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const open = pending();
+    if (!open.length) break;
+    for (const message of open) {
+      message.served = true;
+      deliver(endpoints.find(endpoint => endpoint.messages.includes(message)), message);
+    }
+  }
+  await run;
+  const served = endpoints.flatMap(endpoint =>
+    endpoint.messages.filter(message => message.kind === 'work'));
+  assert.equal(served.length, 3);
+  const lakeWork = served.filter(message => message.job.key);
+  assert.equal(lakeWork.length, 2);
+  const proof = assembly.finish();
+  assert.equal(proof.verification.ok, true);
+  assert.equal(new Set(proof.verification.stations).size, 2);
+  assert.equal(receipts.filter(receipt => receipt.trace.slot === 2).length >= 1, true);
+  assert.equal(proof.plates.length, 2);
+  pool.close();
+});

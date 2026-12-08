@@ -41,11 +41,15 @@ async function onPage(job, layer, signal) {
   };
 }
 
+function keyJobs(plan) {
+  return plan.jobs.flatMap(job => job.key ? [job, job] : [job]);
+}
+
 export async function executePlan(options) {
   const { document, plan, pool, mode, signal, onProgress, onReceipt } = options;
   checkSignal(signal);
   if (mode === 'worker') {
-    await Promise.all(plan.jobs.map(async job => {
+    await Promise.all(keyJobs(plan).map(async job => {
       const layer = findLayer(document, job.layerId);
       const receipt = await pool.submit(
         job,
@@ -59,7 +63,7 @@ export async function executePlan(options) {
     return;
   }
   if (mode !== 'main') throw new RangeError('Unknown execution lane');
-  for (const job of plan.jobs) {
+  for (const job of keyJobs(plan)) {
     await new Promise(resolve => setTimeout(resolve, 0));
     checkSignal(signal);
     const receipt = await onPage(job, findLayer(document, job.layerId), signal);

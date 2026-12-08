@@ -47,7 +47,8 @@ export function mountStudio(root) {
     if (topic === 'revision' || topic === 'selection' || topic === 'initial') {
       plates.paint();
     }
-    if (['start', 'finish', 'revision', 'cancel', 'grade', 'initial', 'ticket', 'machine'].includes(topic)) {
+    if (['start', 'finish', 'revision', 'cancel', 'grade', 'key', 'initial', 'ticket',
+      'machine', 'preview'].includes(topic)) {
       press.paint();
     }
     if (topic !== 'progress' && topic !== 'mode') board.invalidate();

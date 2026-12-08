@@ -22,6 +22,7 @@ export class StationPool {
       active: null,
       completed: 0,
     }));
+    this.pairings = new Map();
   }
 
   status() {
@@ -39,6 +40,9 @@ export class StationPool {
   submit(job, getPacket, signal, progress) {
     checkSignal(signal);
     if (this.closed) throw new Error('Stations are closed');
+    if (job.key && this.slots.length < 2) {
+      throw new Error('A key plate needs both stations');
+    }
     return new Promise((resolve, reject) => {
       const entry = {
         job,
@@ -98,23 +102,44 @@ export class StationPool {
     this.dispatch();
   }
 
+  // A key plate is traced twice. The second copy must land on the other
+  // station, so a record keeps the stations that already returned it.
+  assignable(slot, entry) {
+    if (!entry.job.key) return true;
+    const traced = this.pairings.get(entry.job.id) ?? new Set();
+    return !traced.has(slot.index);
+  }
+
+  record(slot, entry) {
+    if (!entry.job.key) return;
+    const traced = this.pairings.get(entry.job.id) ?? new Set();
+    traced.add(slot.index);
+    this.pairings.set(entry.job.id, traced);
+  }
+
   dispatch() {
     if (this.closed) return;
     for (const slot of this.slots) {
       if (slot.active || !this.waiting.length) continue;
-      const entry = this.waiting.shift();
-      slot.active = entry;
-      entry.slot = slot;
-      try {
-        if (!slot.worker) this.connect(slot);
-        const packet = entry.getPacket();
-        const buffers = inputTransfers(packet);
-        entry.sentAt = performance.now();
-        slot.worker.postMessage({ kind: 'work', job: entry.job, packet }, buffers);
-        entry.detached = buffers.every(buffer => buffer.byteLength === 0);
-      } catch (error) {
-        this.breakSlot(slot, error);
-      }
+      const index = this.waiting.findIndex(entry => this.assignable(slot, entry));
+      if (index < 0) continue;
+      const entry = this.waiting.splice(index, 1)[0];
+      this.begin(slot, entry);
+    }
+  }
+
+  begin(slot, entry) {
+    slot.active = entry;
+    entry.slot = slot;
+    try {
+      if (!slot.worker) this.connect(slot);
+      const packet = entry.getPacket();
+      const buffers = inputTransfers(packet);
+      entry.sentAt = performance.now();
+      slot.worker.postMessage({ kind: 'work', job: entry.job, packet }, buffers);
+      entry.detached = buffers.every(buffer => buffer.byteLength === 0);
+    } catch (error) {
+      this.breakSlot(slot, error);
     }
   }
 
@@ -136,6 +161,7 @@ export class StationPool {
       this.settle(entry, null, cancelled(entry.signal.reason));
     } else if (message.kind === 'done') {
       slot.completed++;
+      this.record(slot, entry);
       this.settle(entry, {
         ...message,
         trace: {
@@ -159,5 +185,6 @@ export class StationPool {
     const error = cancelled('Desk closed');
     for (const entry of this.waiting.splice(0)) this.settle(entry, null, error);
     for (const slot of this.slots) this.breakSlot(slot, error);
+    this.pairings.clear();
   }
 }

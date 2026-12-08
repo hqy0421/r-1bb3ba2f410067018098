@@ -25,6 +25,7 @@ export class StudioSession extends EventTarget {
     this.mode = 'worker';
     this.proof = null;
     this.pick = null;
+    this.keyPlate = null;
     this.active = null;
     this.lastMessage = 'Ready to trace';
     this.serial = 0;
@@ -33,6 +34,10 @@ export class StudioSession extends EventTarget {
         this.cancel(event.detail);
         this.proof = null;
         this.pick = null;
+        if (this.keyPlate && !this.desk.document.layers.some(layer =>
+          layer.id === this.keyPlate && layer.visible)) {
+          this.keyPlate = null;
+        }
         this.lastMessage = event.detail;
       }
       this.emit(event.type);
@@ -75,40 +80,82 @@ export class StudioSession extends EventTarget {
     return true;
   }
 
+  setKeyPlate(value) {
+    if (value !== null && !(typeof value === 'string' && this.desk.document.layers.some(layer =>
+      layer.id === value && layer.visible))) {
+      throw new Error('Choose a visible plate as the key plate');
+    }
+    if (value === this.keyPlate) return;
+    this.cancel('Changed key plate');
+    this.keyPlate = value;
+    this.proof = null;
+    this.pick = null;
+    this.lastMessage = value ? 'Key plate ' + value + ' needs a paired check' : 'No key plate checked';
+    this.emit('key');
+  }
+
+  publishPreview(assembly, plan) {
+    if (!plan.keyPlateId) return;
+    const preview = assembly.preview();
+    if (!preview || !preview.pending || !currentProof(preview, this.desk, this.quality)) return;
+    this.proof = preview;
+    this.pick = null;
+    const waiting = assembly.delivered();
+    this.lastMessage = waiting.keyCopies < 2
+      ? 'Key plate ' + plan.keyPlateId + ' has one station result; ticket held for the second'
+      : 'Partial proof; ticket held until every plate returns';
+    this.emit('preview');
+  }
+
   async run(requested = this.mode) {
     this.cancel('Superseded by a new tracing');
     const { desk, quality } = this;
     const document = desk.document;
-    const plan = planRun(document, desk.revision, quality, ++this.serial);
+    const plan = planRun(document, desk.revision, quality, ++this.serial, this.keyPlate);
     const choice = this.ledger.choose(plan);
-    const mode = requested === 'auto' ? choice.mode : requested;
-    const assembly = new ProofAssembly(plan);
+    // A paired key check is only meaningful across two real Worker stations.
+    const picked = requested === 'auto' ? choice.mode : requested;
+    const mode = plan.keyPlateId ? 'worker' : picked;
+    const held = plan.keyPlateId && picked !== 'worker' ? ' · key plate needs two stations' : '';
+    const assembly = new ProofAssembly(plan, { requireDistinct: true });
     const controller = new AbortController();
     const { signal } = controller;
     const state = {
       controller,
       plan,
       mode,
-      progress: new Map(plan.jobs.map(job => [job.id, { done: 0, total: job.paths }])),
+      assembly,
+      progress: new Map(plan.jobs.map(job => [job.id, {
+        copies: 0,
+        active: 0,
+        total: job.paths * (job.key ? 2 : 1),
+        paths: job.paths,
+      }])),
       windowStart: this.clock.open(),
     };
     this.active = state;
     this.proof = null;
     this.pick = null;
-    this.lastMessage = requested === 'auto' ? choice.reason : 'Tracing on ' + mode;
+    this.lastMessage = (requested === 'auto' ? choice.reason : 'Tracing on ' + mode) + held;
     this.emit('start');
-    const onProgress = (job, done, total) => {
+    const onProgress = (job, done) => {
       if (this.active !== state) return;
-      state.progress.set(job.id, { done, total });
+      const entry = state.progress.get(job.id);
+      if (!entry) return;
+      entry.active = done;
       this.emit('progress');
     };
     try {
       await executePlan({
         document, plan, pool: this.pool, mode, signal,
         onProgress,
-        onReceipt(job, receipt) {
+        onReceipt: (job, receipt) => {
           assembly.accept(job, receipt);
-          onProgress(job, job.paths, job.paths);
+          const entry = state.progress.get(job.id);
+          entry.copies++;
+          entry.active = 0;
+          this.publishPreview(assembly, plan);
+          this.emit('progress');
         },
       });
       await settleFrame();
@@ -119,7 +166,11 @@ export class StudioSession extends EventTarget {
       const measurement = this.clock.close(state.windowStart);
       this.ledger.append(plan, mode, proof, measurement);
       this.proof = proof;
-      this.lastMessage = 'Tracing complete';
+      this.lastMessage = !plan.keyPlateId
+        ? 'Tracing complete'
+        : proof.verification?.ok
+          ? 'Tracing complete · key plate ' + plan.keyPlateId + ' verified by two stations'
+          : 'Tracing complete · key plate ' + plan.keyPlateId + ' failed the paired check';
       return proof;
     } catch (error) {
       controller.abort(error.message);

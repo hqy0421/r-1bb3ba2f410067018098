@@ -1,10 +1,13 @@
 import { countDrawing } from '../artwork/document.js';
 import { resolution } from '../geometry/packet.js';
 
-export function planRun(document, revision, quality, serial) {
+export function planRun(document, revision, quality, serial, keyPlateId = null) {
   const steps = resolution(quality);
   const runId = [document.id, revision, serial].join('/');
   const layers = document.layers.filter(layer => layer.visible);
+  if (keyPlateId != null && !layers.some(layer => layer.id === keyPlateId)) {
+    throw new Error('Choose a visible plate as the key plate');
+  }
   const jobs = layers.map((layer, order) => {
     const knots = layer.strokes.reduce((n, p) => n + p.knots.length, 0);
     const open = layer.strokes.filter(p => !p.closed).length;
@@ -14,6 +17,7 @@ export function planRun(document, revision, quality, serial) {
       layerId: layer.id,
       order,
       quality,
+      key: layer.id === keyPlateId,
       paths: layer.strokes.length,
       samples: (knots - open) * steps + layer.strokes.length,
       inputBytes: knots * 7 * 8 + (layer.strokes.length + 1) * 4,
@@ -26,6 +30,7 @@ export function planRun(document, revision, quality, serial) {
     title: document.title,
     revision,
     quality,
+    keyPlateId: keyPlateId ?? null,
     counts: countDrawing(document),
     width: document.width,
     height: document.height,

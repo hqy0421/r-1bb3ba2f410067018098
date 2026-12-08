@@ -49,10 +49,15 @@ try {
   page.on('pageerror', error => pageErrors.push(error.message));
 
   const waitNotice = text => page.waitForFunction(value =>
-    document.getElementById('studio-notice').textContent === value, text);
+    typeof value === 'string'
+      ? document.getElementById('studio-notice').textContent === value
+      : new RegExp(value.source, value.flags).test(document.getElementById('studio-notice').textContent),
+  typeof text === 'string' ? text : { source: text.source, flags: text.flags });
+  const waitNoticePrefix = prefix => page.waitForFunction(value =>
+    document.getElementById('studio-notice').textContent.startsWith(value), prefix);
   const trace = async () => {
     await page.locator('#trace-drawing').click();
-    await waitNotice('Tracing complete');
+    await waitNoticePrefix('Tracing complete');
   };
   const download = async (label, name) => {
     const pending = page.waitForEvent('download');
@@ -208,6 +213,23 @@ try {
   assert.equal(await gate(), false);
   assert.match(await page.locator('#cut-gate').textContent(), /crosses the top trim boundary/);
   actualEvidence.release.trimViolationBlocked = true;
+
+  await page.locator('#drawing-sample').selectOption('register');
+  await page.locator('#grade').selectOption('press');
+  await page.locator('#key-plate').selectOption('lake');
+  await trace();
+  assert.match(await page.locator('#studio-notice').textContent(), /key plate lake verified by two stations/);
+  assert.equal(await gate(), true);
+  assert.match(await page.locator('#key-check').textContent(), /Both stations agree on the key plate toolpath/);
+  await page.locator('#issue-ticket').click();
+  await waitNotice(/^Issued cutting ticket/);
+  const keyTicket = await download('Download contours', 'key-ticket');
+  assert.deepEqual(keyTicket.cuts.map(cut => cut.plate), ['ochre', 'lake']);
+  assert.equal(keyTicket.cuts.filter(cut => cut.plate === 'lake').length, 1);
+  actualEvidence.keyPlate = {
+    checkedByTwoStations: true,
+    cutOnce: keyTicket.cuts.filter(cut => cut.plate === 'lake').length,
+  };
   assert.deepEqual(pageErrors, []);
   const result = {
     browser: await page.evaluate(() => navigator.userAgent),
